@@ -140,6 +140,32 @@ public class WeekTemplate {
         return day;
     }
 
+    /**
+     * The day restricted to the ranges of an override ({startMin, endMin},
+     * same minutes as the day): the intersection of its working hours (opening
+     * minus breaks) with those ranges, which is also what the real availability
+     * (TimeServiceBean.computeFreeRanges) allows. A closed day stays closed and
+     * an override that falls entirely outside the working hours closes the day.
+     */
+    public static Day restrictToRanges(Day day, List<int[]> ranges) {
+        if (day.closed) return day;
+
+        List<long[]> working = new ArrayList<>();
+        long cursor = day.startMin;
+        for (int[] b : day.breaks) {
+            if (b[0] > cursor) working.add(new long[]{cursor, b[0]});
+            cursor = Math.max(cursor, b[1]);
+        }
+        if (day.endMin > cursor) working.add(new long[]{cursor, day.endMin});
+
+        List<long[]> allowed = new ArrayList<>();
+        for (int[] r : ranges) allowed.add(new long[]{r[0], r[1]});
+
+        List<int[]> restricted = new ArrayList<>();
+        for (long[] r : intersect(working, allowed)) restricted.add(new int[]{(int) r[0], (int) r[1]});
+        return dayFromRanges(restricted);
+    }
+
     /** Free intervals (absolute ms, UTC epoch) in the requested week, for the real availability check. */
     public static List<long[]> freeRangesForWeek(Session session, String cn, Date weekMonday, int minDurationMinutes) throws NotesException {
         Date weekEnd = new Date(weekMonday.getTime() + 7 * DAY_MS);

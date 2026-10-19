@@ -4,7 +4,7 @@ import it.devangarde.ServiceBean;
 import it.devangarde.captcha.CaptchaService;
 
 /**
- * GET .../api.xsp/captcha
+ * GET .../book.xsp/captcha
  *
  * No slug: the captcha does not depend on the user. It should only
  * be requested in the summary step, right before confirmation (the token has

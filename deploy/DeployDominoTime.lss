@@ -1,0 +1,484 @@
+'TODO fix JAR import using DXL
+Option Public
+Option Declare
+
+%Include "lsconst.lss"
+Const ROOT = "C:\Sorgenti\domino-time"
+' Maven builds target\domino-time-<version>.jar. The Jar design element in the NSF
+' is found with the same pattern (whatever version its name carries) and is renamed
+' after the imported file, see ReplaceJar. Lower case: it is also used with Like.
+Const JAR_PATTERN = "domino-time*.jar"
+Const PAGE_NAME = "index.html"
+' File resource name prefix. Leave "" if the page references "index-xxx.js".
+Const RES_PREFIX = ""
+Const TITLE = "Deploy domino-time"
+' Debug output: Print (status bar) + ROOT\deploy-debug.log + DXL dumps in ROOT
+Const DEBUG_ON = False
+
+Dim session As NotesSession
+Dim db As NotesDatabase
+Dim logTxt As String
+Sub Initialize
+	On Error GoTo ErrH
+	Set session = New NotesSession
+	Set db = session.CurrentDatabase
+
+	Dim doBackend As Boolean, doFrontend As Boolean
+	Dim jarPath As String, cssPath As String, jsPath As String
+
+	doBackend = (MessageBox("Import the backend (JAR)?", MB_ICONQUESTION + MB_YESNO, TITLE) = IDYES)
+	doFrontend = (MessageBox("Import the frontend (Vue.js)?", MB_ICONQUESTION + MB_YESNO, TITLE) = IDYES)
+	If Not doBackend And Not doFrontend Then Exit Sub
+	Dbg "===== Deploy started " & Format$(Now, "yyyy-mm-dd hh:nn:ss") & " - db: " & db.Server & "!!" & db.FilePath & " ====="
+
+	' 0. Pre-checks: nothing is changed in the NSF if something is missing
+	If doBackend Then
+		jarPath = FindJarFile(ROOT & "\target")
+		AddLog "JAR: " & jarPath
+	End If
+	If doFrontend Then
+		Call FindDistFiles(ROOT & "\frontend\dist", cssPath, jsPath)
+		AddLog "CSS: " & cssPath
+		AddLog "JS:  " & jsPath
+	End If
+
+	' 1. Backend
+	If doBackend Then Call ReplaceJar(jarPath)
+
+	' 2-4. Frontend
+	If doFrontend Then
+		Call RemoveOldIndexResources()
+		Call ImportFileResource(cssPath, RES_PREFIX & FileNameOf(cssPath), "text/css")
+		Call ImportFileResource(jsPath, RES_PREFIX & FileNameOf(jsPath), "application/javascript")
+		Call UpdatePage(FileNameOf(cssPath), FileNameOf(jsPath))
+	End If
+
+	MessageBox logTxt, MB_ICONINFORMATION, TITLE & ": completed"
+	Exit Sub
+ErrH:
+	MessageBox "Error " & Err & " (line " & Erl & "): " & Error$ & Chr(10) & Chr(10) & logTxt, MB_ICONSTOP, TITLE & ": ERROR"
+	Exit Sub
+End Sub
+' Looks for index-*.css and index-*.js directly in dist (Vite assetsDir "./")
+Sub FindDistFiles(ByVal baseDir As String, cssPath As String, jsPath As String)
+	Dim f As String, nCss As Integer, nJs As Integer
+	f = Dir$(baseDir & "\index-*", 0)
+	Do While f <> ""
+		If LCase$(Right$(f, 4)) = ".css" Then
+			nCss = nCss + 1
+			cssPath = baseDir & "\" & f
+		ElseIf LCase$(Right$(f, 3)) = ".js" Then
+			nJs = nJs + 1
+			jsPath = baseDir & "\" & f
+		End If
+		f = Dir$()
+	Loop
+	If nCss <> 1 Or nJs <> 1 Then
+		Error 1001, "Expected 1 css and 1 js index-* file in " & baseDir & " (found css=" & nCss & ", js=" & nJs & ")"
+	End If
+End Sub
+' Debug line: status bar + ROOT\deploy-debug.log
+Sub Dbg(s As String)
+	Dim f As Integer
+	If Not DEBUG_ON Then Exit Sub
+	Print s
+	On Error Resume Next
+	f = FreeFile
+	Open ROOT & "\deploy-debug.log" For Append As f
+	Print #f, Format$(Now, "hh:nn:ss") & "  " & s
+	Close f
+End Sub
+' Imports (replace-else-create), signs the imported notes with the current ID
+' and returns the first imported note ID
+Function ImportDxl(ByVal dxl As String) As String
+	Dim i As NotesDXLImporter, noteId As String, d As NotesDocument
+
+	Set i = session.CreateDXLImporter(dxl, db)
+	i.DesignImportOption = DXLIMPORTOPTION_REPLACE_ELSE_CREATE
+	i.ReplaceDbProperties = False
+	i.ReplicaRequiredForReplaceOrUpdate = False
+	i.ExitOnFirstFatalError = True
+
+	On Error GoTo ErrImp
+	Call i.Process
+	Dbg "ImportDxl: imported notes=" & i.ImportedNoteCount
+	If i.Log <> "" Then Dbg "ImportDxl: log: " & i.Log
+
+	noteId = i.GetFirstImportedNoteID
+	ImportDxl = noteId
+	Do While noteId <> ""
+		Dbg "ImportDxl: signing noteID=" & noteId
+		Set d = db.GetDocumentByID(noteId)
+		Call d.Sign
+		Call d.Save(True, False)
+		noteId = i.GetNextImportedNoteID(noteId)
+	Loop
+	Exit Function
+ErrImp:
+	Error Err, Error$ & " | DXL log: " & i.Log
+End Function
+' Builds the DXL <item name='$FileData'> elements for a file (CDFILEHEADER + CDFILESEGMENTs).
+' Same layout Designer writes: 10240-byte segments, records split over several items
+' to keep each item well below the 64 KB limit.
+Function BuildFileDataItems(filePath As String, fileSize As Long) As String
+	Const SEG_SIZE = 10240
+	Const SEGS_PER_ITEM = 4
+	Dim src As NotesStream, buf As NotesStream
+	Dim hdr(23) As Byte, sh(17) As Byte, pad(0) As Byte
+	Dim segCount As Long, s As Long, n As Long, segSz As Long
+	Dim chunk As Variant, xml As String
+
+	Set src = session.CreateStream
+	If Not src.Open(filePath, "binary") Then Error 1010, "Cannot open " & filePath
+	fileSize = src.Bytes
+	If fileSize = 0 Then Error 1011, "Empty file: " & filePath
+	segCount = (fileSize + SEG_SIZE - 1) \ SEG_SIZE
+	src.Position = 0
+
+	Set buf = session.CreateStream
+
+	' CDFILEHEADER: LSIG(sig, len) + FileExtLen + FileDataSize + SegCount + Flags + Reserved
+	Call PutWord(hdr, 0, &H61)
+	Call PutDWord(hdr, 2, 24)
+	Call PutWord(hdr, 6, 0)
+	Call PutDWord(hdr, 8, fileSize)
+	Call PutDWord(hdr, 12, segCount)
+	Call PutDWord(hdr, 16, 0)
+	Call PutDWord(hdr, 20, 0)
+	Call buf.Write(hdr)
+
+	For s = 1 To segCount
+		chunk = src.Read(SEG_SIZE)
+		n = UBound(chunk) - LBound(chunk) + 1
+		segSz = n + (n Mod 2)            ' records are word-aligned
+
+		' CDFILESEGMENT: LSIG(sig, len) + DataSize + SegSize + Flags + Reserved
+		Call PutWord(sh, 0, &H60)
+		Call PutDWord(sh, 2, 18 + segSz)
+		Call PutWord(sh, 6, n)
+		Call PutWord(sh, 8, segSz)
+		Call PutDWord(sh, 10, 0)
+		Call PutDWord(sh, 14, 0)
+		Call buf.Write(sh)
+		Call buf.Write(chunk)
+		If n Mod 2 = 1 Then Call buf.Write(pad)
+
+		If (s Mod SEGS_PER_ITEM = 0) Or (s = segCount) Then
+			xml = xml & "<item name='$FileData' sign='true'><rawitemdata type='1'>" & _
+			StreamToBase64(buf) & "</rawitemdata></item>" & Chr(10)
+			Call buf.Truncate
+		End If
+	Next
+	Call src.Close
+	BuildFileDataItems = xml
+End Function
+Function FileToBase64(filePath As String) As String
+	Dim stream As NotesStream
+	Set stream = session.CreateStream
+	If Not stream.Open(filePath, "binary") Then Error 1010, "Cannot open " & filePath
+	If stream.Bytes = 0 Then Error 1011, "Empty file: " & filePath
+	FileToBase64 = StreamToBase64(stream)
+	Call stream.Close
+End Function
+Sub AddLog(s As String)
+	logTxt = logTxt & s & Chr(10)
+	Print s
+End Sub
+' Base64 via MIME entity on a temporary document (never saved)
+Function StreamToBase64(stream As NotesStream) As String
+	Dim tmp As NotesDocument, mime As NotesMIMEEntity, oldConv As Boolean
+
+	stream.Position = 0
+	oldConv = session.ConvertMime
+	session.ConvertMime = False
+	Set tmp = db.CreateDocument
+	Set mime = tmp.CreateMIMEEntity("Body")
+	Call mime.SetContentFromBytes(stream, "application/octet-stream", ENC_NONE)
+	Call mime.EncodeContent(ENC_BASE64)
+	StreamToBase64 = mime.ContentAsText
+	session.ConvertMime = oldConv
+End Function
+Function DesignTitle(doc As NotesDocument) As String
+	Dim t As String
+	t = doc.GetItemValue("$TITLE")(0)
+	If InStr(t, "|") > 0 Then t = StrLeft(t, "|")
+	DesignTitle = Trim$(t)
+End Function
+Function FileNameOf(path As String) As String
+	FileNameOf = StrRightBack(path, "\")
+End Function
+Function ExportNote(doc As NotesDocument) As String
+	Dim ex As NotesDXLExporter
+	Set ex = session.CreateDXLExporter
+	ex.OutputDOCTYPE = False
+	ExportNote = ex.Export(doc)
+End Function
+' Writes text to ROOT\<fileName> (UTF-8), only in debug mode
+Sub DumpFile(fileName As String, txt As String)
+	Dim st As NotesStream
+	If Not DEBUG_ON Then Exit Sub
+	Set st = session.CreateStream
+	If st.Open(ROOT & "\" & fileName, "UTF-8") Then
+		Call st.Truncate
+		Call st.WriteText(txt)
+		Call st.Close
+		Dbg "  dumped " & ROOT & "\" & fileName & " (" & Len(txt) & " chars)"
+	End If
+End Sub
+Sub ImportFileResource(filePath As String, resName As String, mimeType As String)
+	Dim dxl As String
+	dxl = |<?xml version="1.0" encoding="utf-8"?>| & _
+	|<database xmlns="http://www.lotus.com/dxl" version="9.0">| & _
+	|<fileresource name="| & resName & |" mimetype="| & mimeType & |" charset="UTF-8" noreplace="false" publicaccess="true">| & _
+	|<filedata>| & FileToBase64(filePath) & |</filedata>| & _
+	|</fileresource></database>|
+	Call ImportDxl(dxl)
+	AddLog "Imported (public): " & resName
+End Sub
+' flag = "" matches any design element type
+Function FindDesignByTitle(wantedTitle As String, flag As String) As NotesDocument
+	Dim nc As NotesNoteCollection, d As NotesDocument, noteId As String
+
+	Set nc = db.CreateNoteCollection(False)
+	Call nc.SelectAllDesignElements(True)
+	Call nc.BuildCollection
+
+	noteId = nc.GetFirstNoteId
+	Do While noteId <> ""
+		Set d = db.GetDocumentByID(noteId)
+		If Not d Is Nothing Then
+			If LCase$(DesignTitle(d)) = LCase$(wantedTitle) Then
+				If flag = "" Or InStr(d.GetItemValue("$Flags")(0), flag) > 0 Then
+					Dbg "FindDesignByTitle('" & wantedTitle & "'): found noteID=" & noteId & ", $Flags='" & d.GetItemValue("$Flags")(0) & "'"
+					Set FindDesignByTitle = d
+					Exit Function
+				Else
+					Dbg "FindDesignByTitle('" & wantedTitle & "'): title match noteID=" & noteId & " skipped, $Flags='" & d.GetItemValue("$Flags")(0) & "' has no '" & flag & "'"
+				End If
+			End If
+		End If
+		noteId = nc.GetNextNoteId(noteId)
+	Loop
+	Dbg "FindDesignByTitle('" & wantedTitle & "', flag='" & flag & "'): NOT FOUND (" & nc.Count & " design notes scanned)"
+End Function
+Function RemoveDxlItem(ByVal dxl As String, itemName As String) As String
+	Dim p As Long, e As Long
+	p = InStr(dxl, "<item name='" & itemName & "'")
+	If p = 0 Then p = InStr(dxl, "<item name=""" & itemName & """")
+	If p > 0 Then
+		e = InStr(p, dxl, "</item>")
+		If e > 0 Then dxl = Left$(dxl, p - 1) & Mid$(dxl, e + 7)
+	End If
+	RemoveDxlItem = dxl
+End Function
+Sub PutDWord(b() As Byte, ByVal o As Integer, ByVal v As Long)
+	Dim k As Integer
+	For k = 0 To 3
+		b(o + k) = v Mod 256
+		v = v \ 256
+	Next
+End Sub
+' Search/replace of index-<hash>.css / index-<hash>.js in the page DXL
+' (pass-thru text and computed field formulas included), then re-import.
+Sub UpdatePage(cssName As String, jsName As String)
+	Dim doc As NotesDocument, dxl As String, nCss As Integer, nJs As Integer
+
+	Dim newId As String, check As NotesDocument
+
+	Dbg "UpdatePage: looking for page '" & PAGE_NAME & "', new css='" & cssName & "', new js='" & jsName & "'"
+	Set doc = FindDesignByTitle(PAGE_NAME, "W")   ' "W" = page
+	If doc Is Nothing Then Error 1004, "Page '" & PAGE_NAME & "' not found"
+
+	dxl = ExportNote(doc)
+	Dbg "UpdatePage: exported DXL length=" & Len(dxl) & ", root element: <" & DxlRoot(dxl) & ">"
+	Call DumpFile("debug-page-before.xml", dxl)
+
+	dxl = ReplaceAssetRefs(dxl, "css", cssName, nCss)
+	dxl = ReplaceAssetRefs(dxl, "js", jsName, nJs)
+	Dbg "UpdatePage: replacements css=" & nCss & ", js=" & nJs
+	Call DumpFile("debug-page-after.xml", dxl)
+
+	If nCss = 0 Then AddLog "WARNING: no index-*.css reference found in " & PAGE_NAME
+	If nJs = 0 Then AddLog "WARNING: no index-*.js reference found in " & PAGE_NAME
+	If nCss + nJs = 0 Then Exit Sub
+
+	newId = ImportDxl(dxl)
+	If newId = doc.NoteID Then
+		Dbg "UpdatePage: noteID=" & newId & " replaced in place"
+	Else
+		Dbg "UpdatePage: original noteID=" & doc.NoteID & ", imported noteID=" & newId & " (NEW NOTE CREATED!)"
+	End If
+
+	' Verify: re-export the imported note and check that the new names are there
+	If newId <> "" Then
+		Set check = db.GetDocumentByID(newId)
+		If Not check Is Nothing Then
+			dxl = ExportNote(check)
+			Call DumpFile("debug-page-imported.xml", dxl)
+			Dbg "UpdatePage: verify css present=" & (InStr(dxl, cssName) > 0) & ", js present=" & (InStr(dxl, jsName) > 0)
+		End If
+	End If
+	AddLog PAGE_NAME & " updated (css: " & nCss & ", js: " & nJs & " replacements)"
+End Sub
+' The Jar design element is exported as a raw <note>: its content lives in one or more
+' $FileData items (TYPE_COMPOSITE) made of CD records:
+'   CDFILEHEADER  (SIG 0x0061, 24 bytes) + N x CDFILESEGMENT (SIG 0x0060, 18 bytes + data)
+' This exports the existing note, rebuilds the $FileData items from the new JAR,
+' updates $FileSize and re-imports the note (flags and other items unchanged).
+Sub ReplaceJar(jarPath As String)
+	Dim doc As NotesDocument, dxl As String, oldId As String, newId As String
+	Dim fileSize As Long, newItems As String, p As Long, e As Long, insertAt As Long
+	Dim oldName As String, newName As String
+
+	' The existing element is modified, not deleted and re-created: it keeps its note,
+	' so the NSF never lacks the jar, and it takes the name of the imported file
+	Set doc = FindJarDesign()
+	oldId = doc.NoteID
+	oldName = DesignTitle(doc)
+	newName = FileNameOf(jarPath)
+
+	newItems = BuildFileDataItems(jarPath, fileSize)
+	dxl = ExportNote(doc)
+	' The name may be stored in more than one item ($TITLE...): it is replaced in the whole
+	' note. The base64 jar data cannot contain it, as it has no "." nor "-"
+	If oldName <> newName Then dxl = Replace(dxl, oldName, newName)
+	dxl = RemoveDxlItem(dxl, "$FileSize")
+
+	' Remove all existing $FileData items, remembering where the first one was
+	Do
+		p = InStr(dxl, "<item name='$FileData'")
+		If p = 0 Then Exit Do
+		e = InStr(p, dxl, "</item>")
+		If e = 0 Then Error 1003, "Malformed $FileData item in Jar DXL"
+		If insertAt = 0 Then insertAt = p
+		dxl = Left$(dxl, p - 1) & Mid$(dxl, e + 7)
+	Loop
+	If insertAt = 0 Then Error 1003, "Jar DXL has no $FileData items: unexpected structure"
+	dxl = Left$(dxl, insertAt - 1) & _
+	"<item name='$FileSize' sign='true'><number>" & CStr(fileSize) & "</number></item>" & Chr(10) & _
+	newItems & Mid$(dxl, insertAt)
+
+	Dbg "ReplaceJar: fileSize=" & fileSize & ", $FileData XML length=" & Len(newItems) & ", old noteID=" & oldId
+	Call DumpFile("debug-jar-import.xml", dxl)
+	newId = ImportDxl(dxl)
+	Dbg "ReplaceJar: imported noteID=" & newId
+
+	' If the importer created a new note instead of replacing, remove the old one
+	If newId <> "" And newId <> oldId Then
+		Set doc = db.GetDocumentByID(oldId)
+		If Not doc Is Nothing Then Call doc.Remove(True)
+	End If
+	AddLog "JAR replaced: " & oldName & " -> " & newName & " (" & fileSize & " bytes)"
+End Sub
+' Replaces every "index-[A-Za-z0-9_-]+.<ext>" token with newName
+Function ReplaceAssetRefs(ByVal txt As String, ByVal ext As String, ByVal newName As String, count As Integer) As String
+	Dim p As Long, q As Long, lastPos As Long, c As String, result As String
+
+	lastPos = 1
+	p = InStr(1, txt, "index-")
+	If p = 0 Then Dbg "  ReplaceAssetRefs(" & ext & "): no 'index-' found in text"
+	Do While p > 0
+		q = p + 6
+		Do While q <= Len(txt)
+			c = Mid$(txt, q, 1)
+			If c Like "[A-Za-z0-9_]" Or c = "-" Then q = q + 1 Else Exit Do
+		Loop
+		If q > p + 6 And LCase$(Mid$(txt, q, Len(ext) + 1)) = "." & ext Then
+			c = Mid$(txt, q + Len(ext) + 1, 1)
+			If Not (c Like "[A-Za-z0-9]") Then        ' avoid .js matching .json
+				Dbg "  ReplaceAssetRefs(" & ext & "): pos " & p & " '" & Mid$(txt, p, q + Len(ext) + 1 - p) & "' -> '" & newName & "'"
+				result = result & Mid$(txt, lastPos, p - lastPos) & newName
+				lastPos = q + Len(ext) + 1
+				count = count + 1
+			Else
+				Dbg "  ReplaceAssetRefs(" & ext & "): pos " & p & " skipped, followed by '" & c & "'"
+			End If
+		Else
+			Dbg "  ReplaceAssetRefs(" & ext & "): pos " & p & " not a ." & ext & " token: '" & Mid$(txt, p, q - p + 6) & "'"
+		End If
+		p = InStr(q, txt, "index-")
+	Loop
+	ReplaceAssetRefs = result & Mid$(txt, lastPos)
+End Function
+Sub PutWord(b() As Byte, ByVal o As Integer, ByVal v As Long)
+	b(o) = v Mod 256
+	b(o + 1) = (v \ 256) Mod 256
+End Sub
+Sub RemoveOldIndexResources()
+	Dim nc As NotesNoteCollection, d As NotesDocument
+	Dim noteId As String, nextId As String, t As String, pfx As String
+
+	pfx = LCase$(RES_PREFIX & "index-")
+	Set nc = db.CreateNoteCollection(False)
+	Call nc.SelectAllDesignElements(True)
+	Call nc.BuildCollection
+
+	noteId = nc.GetFirstNoteId
+	Do While noteId <> ""
+		nextId = nc.GetNextNoteId(noteId)
+		Set d = db.GetDocumentByID(noteId)
+		If Not d Is Nothing Then
+			t = DesignTitle(d)
+			' flag "g" = file resource (excludes pages, images, etc.)
+			If LCase$(Left$(t, Len(pfx))) = pfx And InStr(d.GetItemValue("$Flags")(0), "g") > 0 Then
+				Call d.Remove(True)
+				AddLog "Removed: " & t
+			End If
+		End If
+		noteId = nextId
+	Loop
+End Sub
+' Name of the first element after the XML declaration (e.g. "page", "note")
+Function DxlRoot(dxl As String) As String
+	Dim p As Long, c As String
+	p = 1
+	Do
+		p = InStr(p, dxl, "<")
+		If p = 0 Then Exit Function
+		c = Mid$(dxl, p + 1, 1)
+		If c <> "?" And c <> "!" Then Exit Do
+		p = p + 1
+	Loop
+	DxlRoot = StrLeft(Mid$(dxl, p + 1, 40), " ")
+End Function
+
+' Maven names the jar domino-time-<version>.jar and deletes the previous ones before
+' building, so there must be exactly one in target. Returns its full path.
+Function FindJarFile(ByVal baseDir As String) As String
+	Dim f As String, n As Integer
+	f = Dir$(baseDir & "\" & JAR_PATTERN, 0)
+	Do While f <> ""
+		n = n + 1
+		FindJarFile = baseDir & "\" & f
+		f = Dir$()
+	Loop
+	If n <> 1 Then
+		Error 1000, "Expected 1 " & JAR_PATTERN & " in " & baseDir & " (found " & n & ")"
+	End If
+End Function
+' The Jar design element already in the NSF, whatever version its name carries
+' (domino-time.jar, domino-time-1.1.0.jar...). There must be exactly one.
+Function FindJarDesign() As NotesDocument
+	Dim nc As NotesNoteCollection, d As NotesDocument, noteId As String
+	Dim found As NotesDocument, names As String, n As Integer
+
+	Set nc = db.CreateNoteCollection(False)
+	Call nc.SelectAllDesignElements(True)
+	Call nc.BuildCollection
+
+	noteId = nc.GetFirstNoteId
+	Do While noteId <> ""
+		Set d = db.GetDocumentByID(noteId)
+		If Not d Is Nothing Then
+			If LCase$(DesignTitle(d)) Like JAR_PATTERN Then
+				n = n + 1
+				Set found = d
+				names = names & " " & DesignTitle(d)
+			End If
+		End If
+		noteId = nc.GetNextNoteId(noteId)
+	Loop
+	If n = 0 Then Error 1002, "No Jar named " & JAR_PATTERN & " in the NSF: import it once from Designer (Code > Jars)"
+	If n > 1 Then Error 1004, "More than one Jar matches " & JAR_PATTERN & " in the NSF:" & names & ". Delete the extra ones in Designer"
+	Set FindJarDesign = found
+End Function

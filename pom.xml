@@ -5,7 +5,7 @@
 
 	<groupId>it.devangarde</groupId>
 	<artifactId>domino-time</artifactId>
-	<version>1.1.0</version>
+	<version>1.1.1</version>
 	<packaging>jar</packaging>
 
 	<properties>
@@ -115,12 +115,37 @@
 	</dependencies>
 
 	<build>
-		<!-- Fixed name (no version suffix) so re-importing the jar into the
-		     NSF's Jar File design element after every build is a straight
-		     overwrite, not a pick-the-new-filename exercise. -->
-		<finalName>${project.artifactId}</finalName>
-
+		<!-- The jar is named after the project version, e.g.
+		     target/domino-time-1.1.1-rc7.jar (Maven default: no finalName). -->
 		<plugins>
+			<!-- Removes any domino-time*.jar left in target by a previous build
+			     (other versions included), before anything is compiled. Only
+			     those files: the rest of target is untouched. -->
+			<plugin>
+				<groupId>org.apache.maven.plugins</groupId>
+				<artifactId>maven-clean-plugin</artifactId>
+				<version>3.2.0</version>
+				<executions>
+					<execution>
+						<id>remove-previous-jars</id>
+						<phase>initialize</phase>
+						<goals>
+							<goal>clean</goal>
+						</goals>
+						<configuration>
+							<excludeDefaultDirectories>true</excludeDefaultDirectories>
+							<filesets>
+								<fileset>
+									<directory>${project.build.directory}</directory>
+									<includes>
+										<include>${project.artifactId}*.jar</include>
+									</includes>
+								</fileset>
+							</filesets>
+						</configuration>
+					</execution>
+				</executions>
+			</plugin>
 			<plugin>
 				<groupId>org.apache.maven.plugins</groupId>
 				<artifactId>maven-compiler-plugin</artifactId>

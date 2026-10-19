@@ -258,7 +258,7 @@ public abstract class TimeServiceBean extends ServiceBean {
 
     /**
      * pathInfo is everything after the XPage itself, e.g. for
-     * /api.xsp/week/&lt;slug&gt; pathInfo is "/week/&lt;slug&gt;": segment 0 is the
+     * /book.xsp/week/&lt;slug&gt; pathInfo is "/week/&lt;slug&gt;": segment 0 is the
      * REST service name (week/create), segment 1 is the slug. Any further
      * segment (/week/&lt;slug&gt;/whatever) is ignored.
      */

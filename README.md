@@ -30,7 +30,7 @@ Requires HCL Domino 12 or later. The application is distributed as a template (`
 1. Sign the template with the server ID, or with a user ID that has write access to the users' mail files.
 2. Create a new database using the `DominoTime` template.
 3. Check the ACL:
-   - `Anonymous` must have **Reader** access, with no additional attributes.
+   - `Anonymous` must have **No Access**, with only the **Read public documents** attribute selected.
    - (Optional) Users (e.g. `*/Org`) have **Author** access, so they can manage the settings of their own profile (e.g. suspend bookings, change appointment types, durations, availability...), without the **Create documents** attribute.
 
 The services run as the signer, so that ID must also be able to read the Domino Directory.
@@ -123,13 +123,13 @@ The user's e-mail address is read from the Domino Directory (`InternetAddress` i
 
 ## Building the Java sources
 
-The Java sources are built with Maven into a single `domino-time.jar`, which you then import into the NSF as a Jar File design element in Designer.
+The Java sources are built with Maven into a single jar, named after the project version, which you then import into the NSF as a Jar File design element in Designer.
 
 ```bash
 mvn package
 ```
 
-The jar is written to `target/domino-time.jar`.
+The jar is written to `target/domino-time-<version>.jar` (e.g. `target/domino-time-1.1.1-rc7.jar`). Any `domino-time*.jar` already in `target`, whatever its version, is deleted first, so the folder always holds the jar of the last build only.
 
 The build compiles against `Notes.jar` and several XPages Extension Library / Domino Services OSGi jars, all proprietary HCL/IBM jars not published on Maven Central. No jar is ever copied into the project: the build resolves them directly from a local Notes/Domino Designer install, via two environment variables (or the equivalent `-D` override, see `pom.xml`):
 
@@ -142,7 +142,7 @@ The build compiles against `Notes.jar` and several XPages Extension Library / Do
 mvn package -Dnotes.home="C:/Notes" -Dextlib.version="14.5.1.v00_00_20260302-2103"
 ```
 
-JSON is handled with `com.ibm.commons.util.io.json`, the same library used by XPages REST services, shipped with Domino itself: no extra jar is needed in the NSF besides `domino-time.jar`. The Servlet API is resolved from Maven Central at compile time only (`provided` scope) and is supplied by Domino at runtime.
+JSON is handled with `com.ibm.commons.util.io.json`, the same library used by XPages REST services, shipped with Domino itself: no extra jar is needed in the NSF besides the one built here. The Servlet API is resolved from Maven Central at compile time only (`provided` scope) and is supplied by Domino at runtime.
 
 ## Third-party components and attributions
 

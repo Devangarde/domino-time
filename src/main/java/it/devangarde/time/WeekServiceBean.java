@@ -22,7 +22,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
 /**
- * GET .../api.xsp/week/{slug}slug?date=ISO-8601&full=true
+ * GET .../book.xsp/week/{slug}slug?date=ISO-8601&full=true
  *
  * date is any instant within the desired week (server resolves it to that
  * week's Monday..Sunday); omitted, it defaults to the current week. There is
@@ -112,21 +112,41 @@ public class WeekServiceBean extends TimeServiceBean {
         // lost in the structural derivation: different from minDuration()
         // used for real availability, which instead reflects the minimum
         // bookable duration.
+        //
+        // Two models of the 7 days are sent, in the same shape:
+        // - "week": the working hours of the CalendarProfile alone, no
+        //   override and no Out of Office. The client draws it as the "empty"
+        //   week shown while a week is loading or dragged.
+        // - "template": the week as it can really be booked, i.e. the working
+        //   hours restricted by the overrides of the user (what the real
+        //   availability, see TimeServiceBean.computeFreeRanges, also allows).
         Date probeMonday = mondayOfWeekContaining(DAY_FORMAT.parse(PROBE_DATE));
         TimeZone tz = getTimeZone();
-        WeekTemplate.Day[] template = WeekTemplate.deriveTemplate(this.session, this.username, probeMonday, targetMonday, tz, 1);
+        WeekTemplate.Day[] week = WeekTemplate.deriveTemplate(this.session, this.username, probeMonday, targetMonday, tz, 1);
+        WeekTemplate.Day[] template = week.clone();
         for (int d = 0; d < 7; d++) {
             if (this.overrides[d].active) {
-                template[d] = WeekTemplate.dayFromRanges(overrideRangesUtcMinutes(d, targetMonday));
+                template[d] = WeekTemplate.restrictToRanges(week[d], overrideRangesUtcMinutes(d, targetMonday));
             }
         }
         profileJson.put("timeZone", NotesTimeZone.guessIanaId(tz));
         if (this.advanceDays != null) {
             profileJson.put("advanceDays", this.advanceDays);
         }
+        profileJson.put("week", daysToJson(week));
+        profileJson.put("template", daysToJson(template));
 
-        JsonJavaArray templateJson = new JsonJavaArray();
-        for (WeekTemplate.Day d : template) {
+        JsonJavaObject outOfOffice = buildOutOfOfficeJson();
+        if (outOfOffice != null) {
+            profileJson.put("outOfOffice", outOfOffice);
+        }
+
+        return profileJson;
+    }
+
+    private static JsonJavaArray daysToJson(WeekTemplate.Day[] days) {
+        JsonJavaArray daysJson = new JsonJavaArray();
+        for (WeekTemplate.Day d : days) {
             JsonJavaObject dj = new JsonJavaObject();
             dj.put("closed", d.closed);
             if (!d.closed) {
@@ -141,16 +161,9 @@ public class WeekServiceBean extends TimeServiceBean {
                 }
                 dj.put("breaks", breaksJson);
             }
-            templateJson.add(dj);
+            daysJson.add(dj);
         }
-        profileJson.put("template", templateJson);
-
-        JsonJavaObject outOfOffice = buildOutOfOfficeJson();
-        if (outOfOffice != null) {
-            profileJson.put("outOfOffice", outOfOffice);
-        }
-
-        return profileJson;
+        return daysJson;
     }
 
     /**

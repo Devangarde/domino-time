@@ -47,14 +47,21 @@ public class ServiceBean extends com.ibm.xsp.extlib.component.rest.CustomService
 		this.response.setHeader("Content-Type", "application/json; charset=UTF-8");
 		
 		this.body = new JsonJavaObject();
-		
+
+		// fail() rather than throw: a ServiceException thrown from here is
+		// wrapped by CustomService as "Error while rendering service"
+		if (!isAnonymousNoAccess()) {
+			this.fail(new IllegalStateException("invalidAnonymousAclAccess"), ResponseCode.INTERNAL_ERROR);
+			return;
+		}
+
 		this.buildQueryString();
 		this.buildPayload();
 		
 		try {
 			this.session = ExtLibUtil.getCurrentSessionAsSigner();
 			this.db = this.session.getCurrentDatabase();
-			
+
             Method m = this.getClass().getDeclaredMethod(this.request.getMethod().toLowerCase());
             m.invoke(this);
 		} catch (NoSuchMethodException e) {
@@ -84,6 +91,28 @@ public class ServiceBean extends com.ibm.xsp.extlib.component.rest.CustomService
 		
 	}
 	
+	/**
+	 * The application is only safe when Anonymous has No Access (plus the
+	 * "Read public documents" attribute): with any higher level anonymous
+	 * users could read the profiles directly. Without an explicit Anonymous
+	 * entry, Domino gives anonymous users the -Default- level.
+	 * Read as signer, since an anonymous user cannot read the ACL; the
+	 * database is not recycled here, it is the same handle used later.
+	 */
+	private static boolean isAnonymousNoAccess() throws ServiceException {
+		ACL acl = null;
+		try {
+			acl = ExtLibUtil.getCurrentSessionAsSigner().getCurrentDatabase().getACL();
+			ACLEntry entry = acl.getEntry("Anonymous");
+			if (entry == null) entry = acl.getEntry("-Default-");
+			return entry == null || entry.getLevel() == ACL.LEVEL_NOACCESS;
+		} catch (NotesException e) {
+			throw new ServiceException(e, ResponseCode.INTERNAL_ERROR);
+		} finally {
+			try { if (acl != null) acl.recycle(); } catch (NotesException ignored) {}
+		}
+	}
+
 	/** Secret used to derive the captcha token key: the replica ID of this database. */
 	protected String getSalt() throws NotesException {
 		return this.db.getReplicaID();

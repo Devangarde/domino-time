@@ -19,7 +19,7 @@ import java.util.TimeZone;
 import java.util.Vector;
 
 /**
- * POST .../api.xsp/create/&lt;slug&gt;
+ * POST .../book.xsp/create/&lt;slug&gt;
  *
  * Expected payload:
  * { "start": "ISO-8601", "end": "ISO-8601", "type": "...", "name": "...",
