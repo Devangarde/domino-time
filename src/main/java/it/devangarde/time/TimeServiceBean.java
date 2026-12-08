@@ -7,6 +7,7 @@ import lotus.domino.DateTime;
 import lotus.domino.Document;
 import lotus.domino.NotesCalendar;
 import lotus.domino.NotesException;
+import lotus.domino.Session;
 import lotus.domino.View;
 import com.ibm.commons.util.io.json.JsonJavaArray;
 import com.ibm.commons.util.io.json.JsonJavaObject;
@@ -24,7 +25,7 @@ import java.util.regex.Pattern;
 
 /**
  * Common base for the APIs tied to a user: resolves the slug from the
- * path (.../week/&lt;slug&gt;, .../create/&lt;slug&gt;), loads the User document from
+ * path (.../week/&lt;slug&gt;, .../create/&lt;slug&gt;, .../boot/&lt;key&gt;), loads the User document from
  * the application's own NSF (not from the mail file), and validates that it
  * exists and is enabled.
  *
@@ -67,13 +68,34 @@ public abstract class TimeServiceBean extends ServiceBean {
     private NotesCalendar calendar;
     private String userEmail;
 
-    /** Call this as the first line of get()/post() in subclasses. */
+    /** Call this as the first line of get()/post() in subclasses: loads the profile of the slug in the path. */
     protected void loadProfile() throws Exception {
-        this.slug = extractSlug(this.request.getPathInfo());
-        if (this.slug.isEmpty()) {
+        String slug = pathKey();
+        if (slug.isEmpty()) {
             throw new BadRequestException("invalidUrl");
         }
+        if (!findProfile(slug)) {
+            throw new BadRequestException("userNotFound");
+        }
+    }
 
+    /** The key in the path, e.g. the slug of /week/&lt;slug&gt;; "" when missing. */
+    protected String pathKey() {
+        return extractSlug(this.request.getPathInfo());
+    }
+
+    /** The session of the request (as signer), for the helpers working on this bean, e.g. Week. */
+    Session getSession() {
+        return this.session;
+    }
+
+    /**
+     * Loads the profile with the given slug. Returns false when no profile
+     * has that slug (nothing is loaded then); a profile that exists but
+     * cannot be used (suspended, incomplete...) is an error.
+     */
+    protected boolean findProfile(String slug) throws Exception {
+        this.slug = slug;
         View users = this.db.getView("By Slug");
         if (users == null) {
             throw new IllegalStateException("usersViewNotFound");
@@ -84,7 +106,7 @@ public abstract class TimeServiceBean extends ServiceBean {
             users.recycle();
         }
         if (this.userDoc == null) {
-            throw new BadRequestException("userNotFound");
+            return false;
         }
 
         // Suspended when Enabled is empty (not when it holds "0"/false: it is
@@ -109,6 +131,7 @@ public abstract class TimeServiceBean extends ServiceBean {
 
         loadAdvanceLimit();
         loadOverrides();
+        return true;
     }
 
     /** AdvanceLimit (checkbox, presence-based like Enabled) + AdvanceDays (number). */
@@ -259,7 +282,7 @@ public abstract class TimeServiceBean extends ServiceBean {
     /**
      * pathInfo is everything after the XPage itself, e.g. for
      * /book.xsp/week/&lt;slug&gt; pathInfo is "/week/&lt;slug&gt;": segment 0 is the
-     * REST service name (week/create), segment 1 is the slug. Any further
+     * REST service name (week/create/boot), segment 1 is the slug. Any further
      * segment (/week/&lt;slug&gt;/whatever) is ignored.
      */
     private static String extractSlug(String pathInfo) {

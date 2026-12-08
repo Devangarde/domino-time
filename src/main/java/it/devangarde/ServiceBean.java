@@ -77,8 +77,8 @@ public class ServiceBean extends com.ibm.xsp.extlib.component.rest.CustomService
             */
             if (cause instanceof BadRequestException) {
             	this.fail(cause, ResponseCode.BAD_REQUEST);
-            /*} else if (cause instanceof UnauthorizedException) {
-            	this.fail(cause, ResponseCode.UNAUTHORIZED);*/
+            } else if (cause instanceof UnauthorizedException) {
+            	this.fail(cause, ResponseCode.UNAUTHORIZED);
             } else {
             	this.fail(cause, ResponseCode.INTERNAL_ERROR);
             }
@@ -157,7 +157,9 @@ public class ServiceBean extends com.ibm.xsp.extlib.component.rest.CustomService
 	
 	private void buildQueryString() {
 		this.queryString = new HashMap<>();
-        String[] pairs = this.request.getQueryString().split("&");
+		String raw = this.request.getQueryString();
+		if (raw == null || raw.isEmpty()) return;
+        String[] pairs = raw.split("&");
         for (String pair : pairs) {
             int idx = pair.indexOf("=");
             String key;
